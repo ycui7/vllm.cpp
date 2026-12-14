@@ -294,14 +294,20 @@ ForwardLogits WrapDeviceLogits(DBuf&& dlogits, int64_t rows, int64_t vocab) {
 // largest per-step buffer through the host. Returns the LAST row's logits as an
 // ON-DEVICE [1, vocab] f32 DBuf (NO host Download) — the device-resident forward
 // core shared by the host + on-device logits wrappers.
-DBuf VLForwardLastLogitsDBuf(
+// Shared decoder core for BOTH logits arms and the pooling arm: seed the
+// residual stream from the borrowed merged embeddings, run the layers (with
+// the DeepStack adds), and apply the final RMSNorm. Returns the post-final-norm
+// [T, H] bf16 stream. Byte-for-byte the same op sequence as the pre-split
+// `VLForwardLastLogitsDBuf` through this return — the logits arm below is the
+// untouched remainder of that function, and `Qwen3VLForwardStepLastHidden` is
+// the pooling consumer (MODEL-MM-QWEN3-VL-EMBED).
+DBuf VLForwardNormedHiddenDBuf(
     Dev d, const Tensor& inputs_embeds, const Tensor& positions3_dev, int64_t T,
     const Tensor& deepstack, int64_t L,
     const Tensor& cos_sin_cache, const CommonAttentionMetadata& meta,
     const std::vector<PagedKvCache>& attn_kv, const Qwen3DenseWeights& weights,
     const HfConfig& config, const vt::RopeArgs& rope) {
   const int64_t H = config.hidden_size;
-  const int64_t vocab = config.vocab_size;
   const float eps = static_cast<float>(config.rms_norm_eps);
 
   VT_CHECK(inputs_embeds.data != nullptr,
@@ -362,8 +368,24 @@ DBuf VLForwardLastLogitsDBuf(
     vt::FusedChain(d.q, dnorm.t(), hidden.t(), w_fn, &res.t(), vt::kFusedAddRmsNormStd, eps);
   else
     vt::RmsNorm(d.q, dnorm.t(), hidden.t(), w_fn, vt::RmsNormArgs{eps, false}, &res.t());
+  return dnorm;
+}
 
-  // Gather the LAST row, then tied lm_head (== embed_tokens^T via MatmulBT).
+// The logits arm: the shared core above, then the LAST-row gather and the tied
+// lm_head (== embed_tokens^T via MatmulBT). The tail is the untouched
+// remainder of the pre-split `VLForwardLastLogitsDBuf`, so every gated logits
+// run before MODEL-MM-QWEN3-VL-EMBED is reproduced op-for-op.
+DBuf VLForwardLastLogitsDBuf(
+    Dev d, const Tensor& inputs_embeds, const Tensor& positions3_dev, int64_t T,
+    const Tensor& deepstack, int64_t L,
+    const Tensor& cos_sin_cache, const CommonAttentionMetadata& meta,
+    const std::vector<PagedKvCache>& attn_kv, const Qwen3DenseWeights& weights,
+    const HfConfig& config, const vt::RopeArgs& rope) {
+  const int64_t H = config.hidden_size;
+  const int64_t vocab = config.vocab_size;
+  DBuf dnorm = VLForwardNormedHiddenDBuf(d, inputs_embeds, positions3_dev, T,
+                                         deepstack, L, cos_sin_cache, meta,
+                                         attn_kv, weights, config, rope);
   DBuf last(d, DType::kBF16, {1, H});
   d.b.Copy(d.q, last.ptr(),
            static_cast<char*>(dnorm.ptr()) + static_cast<size_t>((T - 1) * H) * vt::SizeOf(DType::kBF16),
@@ -450,8 +472,44 @@ Qwen3VLWeights LoadQwen3VLWeights(const std::vector<SafetensorsFile>& shards,
 
   Qwen3VLWeights w;
   w.text = LoadTextBackbone(get, config);
-  // Vision tower (model.visual.*), bf16 -> f32; w.vision_cfg holds the Qwen3-VL-4B
-  // defaults. Shared with the 27B path via LoadQwen3VLVisionWeights.
+  // MODEL-MM-QWEN3-VL-EMBED: resolve the tower geometry from
+  // `config.vision_config`, the SAME arm `Qwen3_5FamilyVisionConfig`
+  // (qwen3_5_weights.cpp:1893-1910) takes for its family. Before this, the
+  // pure Qwen3-VL row ran on the struct's default — the Qwen3-VL-4B geometry
+  // — and every gated 4B checkpoint agreed with those defaults by luck, so
+  // the gap was invisible. Upstream sizes the tower from the config
+  // (qwen3_vl.py:536-628 @ 5559679229), and any smaller member of the family
+  // disagrees with at least one default (this row's 2B embedding checkpoint:
+  // `out_hidden_size` 2048 against the default 2560, which made the merger's
+  // fc2 declare [2560, 4096] over a [2048, 4096] store; 0.8B: depth 12,
+  // hidden 768). Checkpoint value wins; a key the config omits keeps the
+  // default, exactly like the family parser.
+  if (const auto vc = config.raw.find("vision_config");
+      vc != config.raw.end() && vc->is_object()) {
+    const auto read = [&vc](const char* key, int64_t& field) {
+      const auto it = vc->find(key);
+      if (it != vc->end() && it->is_number_integer()) field = it->get<int64_t>();
+    };
+    read("hidden_size", w.vision_cfg.hidden_size);
+    read("num_heads", w.vision_cfg.num_heads);
+    read("depth", w.vision_cfg.depth);
+    read("intermediate_size", w.vision_cfg.intermediate_size);
+    read("out_hidden_size", w.vision_cfg.out_hidden_size);
+    read("patch_size", w.vision_cfg.patch_size);
+    read("temporal_patch_size", w.vision_cfg.temporal_patch_size);
+    read("spatial_merge_size", w.vision_cfg.spatial_merge_size);
+    read("num_position_embeddings", w.vision_cfg.num_position_embeddings);
+    read("in_channels", w.vision_cfg.in_channels);
+    const auto eps = vc->find("norm_eps");
+    if (eps != vc->end() && eps->is_number())
+      w.vision_cfg.norm_eps = eps->get<float>();
+    const auto ds = vc->find("deepstack_visual_indexes");
+    if (ds != vc->end() && ds->is_array())
+      w.vision_cfg.deepstack_visual_indexes = ds->get<std::vector<int>>();
+  }
+  // Vision tower (model.visual.*), bf16 -> f32; `w.vision_cfg` now holds the
+  // checkpoint's own geometry (defaults only for keys it omits). Shared with
+  // the 27B path via LoadQwen3VLVisionWeights.
   //
   // #607 L3, the TOWER SKIP. `w.vision_cfg` above is the constructed-but-
   // uninitialised half: the geometry is resolved either way, only the storage is
@@ -715,6 +773,77 @@ std::vector<float> Qwen3VLForwardStepLastLogits(
   return VLForwardLastLogits(d, inputs_embeds, positions3, num_tokens,
                              deepstack, deepstack_levels, cos_sin_cache_bf16,
                              meta, attn_kv, weights_text, config, rope);
+}
+
+// POOLING step (MODEL-MM-QWEN3-VL-EMBED): the shared decoder core, then the
+// LAST row of the post-final-norm stream downloaded and widened to f32. The
+// row IS the answer — no lm_head, no vocab. The registered pooling forward
+// wraps it in the host ForwardLogits carrier the PoolingRunner consumes
+// (vocab field := hidden_size, the llama_embedding_registry contract).
+std::vector<float> Qwen3VLForwardStepLastHidden(
+    vt::Queue& queue, const Qwen3DenseWeights& weights_text, const HfConfig& config,
+    const vt::Tensor& inputs_embeds, const vt::Tensor& positions3,
+    int64_t num_tokens, const vt::Tensor& deepstack, int64_t deepstack_levels,
+    const vt::Tensor& cos_sin_cache_bf16, const v1::CommonAttentionMetadata& meta,
+    const std::vector<PagedKvCache>& attn_kv) {
+  Backend& backend = vt::GetBackend(queue.device.type);
+  Dev d{backend, queue};
+  const vt::RopeArgs rope = MropeArgs(config);
+  const int64_t H = config.hidden_size;
+  DBuf dnorm = VLForwardNormedHiddenDBuf(
+      d, inputs_embeds, positions3, num_tokens, deepstack, deepstack_levels,
+      cos_sin_cache_bf16, meta, attn_kv, weights_text, config, rope);
+  DBuf last(d, DType::kBF16, {1, H});
+  d.b.Copy(d.q, last.ptr(),
+           static_cast<char*>(dnorm.ptr()) +
+               static_cast<size_t>((num_tokens - 1) * H) * vt::SizeOf(DType::kBF16),
+           static_cast<size_t>(H) * vt::SizeOf(DType::kBF16));
+  std::vector<uint16_t> bits(static_cast<size_t>(H));
+  last.Download(d, bits.data());
+  std::vector<float> out(static_cast<size_t>(H));
+  for (int64_t i = 0; i < H; ++i) out[static_cast<size_t>(i)] = vt::BF16ToF32(bits[static_cast<size_t>(i)]);
+  return out;
+}
+
+// TEXT-ONLY pooling step (MODEL-MM-QWEN3-VL-EMBED): token-embedding lookup
+// (the mm embed hook's own `embed_input_ids` half), upstream's text-only
+// MRoPE positions uploaded as [3, T] i32 (the driver's pos3 convention),
+// then the shared decoder core with an absent DeepStack (text prefill has no
+// tower to contribute multiscale rows — the core's has_ds arm is the same
+// arm the decode steps take).
+std::vector<float> Qwen3VLForwardStepTextLastHidden(
+    vt::Queue& queue, const Qwen3DenseWeights& weights_text, const HfConfig& config,
+    const std::vector<int32_t>& token_ids, const std::vector<int32_t>& positions3,
+    const vt::Tensor& cos_sin_cache_bf16, const v1::CommonAttentionMetadata& meta,
+    const std::vector<PagedKvCache>& attn_kv) {
+  Backend& backend = vt::GetBackend(queue.device.type);
+  Dev d{backend, queue};
+  const vt::RopeArgs rope = MropeArgs(config);
+  const int64_t T = static_cast<int64_t>(token_ids.size());
+  const int64_t H = config.hidden_size;
+  VT_CHECK(T > 0, "qwen3-vl text embed step: empty step");
+  VT_CHECK(static_cast<int64_t>(positions3.size()) == 3 * T,
+           "qwen3-vl text embed step: positions3 carries " +
+               std::to_string(positions3.size()) + " entries for " +
+               std::to_string(T) + " tokens (expected the flat [3, T] form)");
+  DBuf ids(d, DType::kI32, {T}, token_ids.data());
+  DBuf emb(d, DType::kBF16, {T, H});
+  Tensor table = ResidentWeight(d, weights_text.embed_tokens, {config.vocab_size, H});
+  vt::Embedding(d.q, emb.t(), table, ids.t());
+  DBuf pos3(d, DType::kI32, {3, T}, positions3.data());
+  DBuf dnorm = VLForwardNormedHiddenDBuf(d, emb.t(), pos3.t(), T, Tensor{}, 0,
+                                         cos_sin_cache_bf16, meta, attn_kv,
+                                         weights_text, config, rope);
+  DBuf last(d, DType::kBF16, {1, H});
+  d.b.Copy(d.q, last.ptr(),
+           static_cast<char*>(dnorm.ptr()) +
+               static_cast<size_t>((T - 1) * H) * vt::SizeOf(DType::kBF16),
+           static_cast<size_t>(H) * vt::SizeOf(DType::kBF16));
+  std::vector<uint16_t> bits(static_cast<size_t>(H));
+  last.Download(d, bits.data());
+  std::vector<float> out(static_cast<size_t>(H));
+  for (int64_t i = 0; i < H; ++i) out[static_cast<size_t>(i)] = vt::BF16ToF32(bits[static_cast<size_t>(i)]);
+  return out;
 }
 
 ForwardLogits Qwen3VLForwardStepLastLogitsDevice(

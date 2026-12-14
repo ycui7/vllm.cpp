@@ -161,6 +161,9 @@ class ApiServer {
   // attached (the transcriber precedent), so a text server answers 404 at the
   // route table.
   DispatchResult handle_embeddings(const std::string& request_body) const;
+  // MODEL-MM-QWEN3-VL-RERANK: POST /v1/rerank (query + documents →
+  // relevance scores). Registered only when the rerank seam is attached.
+  DispatchResult handle_rerank(const std::string& request_body) const;
 
   // POST /v1/ner (MODEL-GLINER25, ABI v27). GLiNER-native NER endpoint:
   // request carries `text` + `labels` (entity types) + optional `threshold`
@@ -309,9 +312,38 @@ class ApiServer {
     std::vector<std::vector<float>> embeddings;
     int64_t prompt_tokens = 0;
   };
+  // One embedding input. The plain-text form (`text`) is what every caller
+  // sent before this struct existed — string or array-of-strings `input`
+  // lands here unchanged. The `parts` form carries an OBJECT input item in
+  // the vLLM pooling-doc shape (content parts in the OpenAI chat vocabulary,
+  // or the offline {text, image} pair normalized to them): set for
+  // media-carrying requests, nullopt for every text input.
+  // MODEL-MM-QWEN3-VL-EMBED: the embedder routes parts through the per-arch
+  // multimodal chat seam — the SAME ChatContentPart vocabulary and the SAME
+  // seam /v1/chat/completions uses, so an image reaches the model through one
+  // owner. A server without a seam (or a seam that returns nullopt for the
+  // parts) answers the input from its joined `text`, which the route always
+  // fills — never from an empty prompt.
+  struct EmbedInput {
+    std::string text;
+    std::optional<std::vector<ChatContentPart>> parts;
+  };
   using EmbedFn =
-      std::function<EmbeddingBatch(const std::vector<std::string>& inputs)>;
+      std::function<EmbeddingBatch(const std::vector<EmbedInput>& inputs)>;
   void set_embedder(EmbedFn embedder) { embedder_ = std::move(embedder); }
+
+  // MODEL-MM-QWEN3-VL-RERANK: the seam backing POST /v1/rerank for a
+  // CROSS-ENCODER pooling model (the Qwen3-VL reranker family). ADDITIVE and
+  // OPT-IN like the embedder above: absent => the route is not registered
+  // (404), byte-identical to a server without a reranker. The callback scores
+  // ONE (query, document) pair per returned float — document order, before
+  // the handler's top_n sort — and accumulates the token count it spent.
+  // Inputs reuse EmbedInput verbatim: a rerank document is an embed input
+  // wearing a different hat (text and/or one raw image part).
+  using RerankFn = std::function<std::vector<float>(
+      const EmbedInput& query, const std::vector<EmbedInput>& documents,
+      int64_t& prompt_tokens)>;
+  void set_rerank(RerankFn reranker) { reranker_ = std::move(reranker); }
 
   // Attach the NER seam backing POST /v1/ner and POST /v1/systemone
   // (MODEL-GLINER25, ABI v27). ADDITIVE and OPT-IN like the embedder above:
@@ -468,6 +500,7 @@ class ApiServer {
   SasFn sas_;
 #endif
   EmbedFn embedder_;
+  RerankFn reranker_;  // MODEL-MM-QWEN3-VL-RERANK
   NerFn ner_;
   ScoreFn score_;
   DecisionFn decision_;

@@ -337,6 +337,22 @@ struct Args {
   // compares against, and #1985 is what taking anything else cost. The escape
   // hatch is exactly the one upstream's own warning names.
   std::string generation_config = "auto";
+  // MODEL-MM-QWEN3-VL-EMBED: vLLM's --runner (cli_args.py:1141: generate |
+  // pooling; this engine also accepts its historical value "text" for the
+  // generate runner). "pooling" resolves the "<arch>Embedding" registration
+  // when one exists and routes the server to the /v1/embeddings surface with
+  // the multimodal seam installed — the pair that upstream expresses as
+  // runner=pooling + --convert embed. Default: every existing launch is
+  // byte-identical.
+  std::string runner = "text";
+  // MODEL-MM-QWEN3-VL-RERANK: vLLM's --convert (cli_args.py:1142,
+  // embed|classify) — the pair partner of runner=pooling for checkpoints
+  // that share ONE arch string across the embedding and reranker releases
+  // (Qwen3-VL: chat, embedding and reranker all say
+  // Qwen3VLForConditionalGeneration). Unset until given; "classify" is
+  // refused unless --runner pooling was asked (upstream arg_utils
+  // validates the same dependency).
+  std::string convert;
   std::string reasoning_parser = "none";
   // vLLM's --enable-auto-tool-choice (cli_args.py:105, default False). Accepted
   // and INERT here (see kAcceptedInertArgs below) but still RECORDED, because
@@ -672,6 +688,32 @@ Args ParseArgs(int argc, char** argv) {
         Usage(argv[0], 2);
       }
       a.disable_sliding_window = flag == "--disable-sliding-window";
+    } else if (flag == "--runner") {
+      // MODEL-MM-QWEN3-VL-EMBED: value set mirrors vLLM's literal choices
+      // (cli_args.py:1141 `--runner generate|pooling`), plus this engine's
+      // historical "text" spelling of the generate runner. An unknown value
+      // is REFUSED BY NAME, never defaulted: silently ignoring --runner
+      // pooling would start a chat server over an embedding checkpoint.
+      a.runner = NextArg(argc, argv, i, argv[0]);
+      if (a.runner != "text" && a.runner != "generate" &&
+          a.runner != "pooling") {
+        std::cerr << "server: --runner must be one of generate, pooling, text "
+                  << "(got '" << a.runner << "')\n";
+        Usage(argv[0], 2);
+      }
+    } else if (flag == "--convert") {
+      // MODEL-MM-QWEN3-VL-RERANK: mirrors vLLM's literal choices
+      // (cli_args.py:1142 `--convert none|embed|classify`), minus "none":
+      // this engine reaches pooling only through --runner, and a pooling
+      // server without an output head answers nothing. The runner
+      // dependency is validated after parsing (flag order must not
+      // matter).
+      a.convert = NextArg(argc, argv, i, argv[0]);
+      if (a.convert != "embed" && a.convert != "classify") {
+        std::cerr << "server: --convert must be one of embed, classify "
+                  << "(got '" << a.convert << "')\n";
+        Usage(argv[0], 2);
+      }
     } else if (flag == "--generation-config") {
       a.generation_config = NextArg(argc, argv, i, argv[0]);
     } else if (flag == "--tool-call-parser") {
@@ -1698,13 +1740,57 @@ int VllmServerMain(int argc, char** argv) {
       // path vllm_embed drives — and registers NO generate routes (vLLM's
       // task-conditional registration, api_server.py:255-265). ──────────────
       bool pooling_model = false;
+      // MODEL-MM-QWEN3-VL-EMBED: the resolved pooling registration itself, so
+      // the dispatch can ask the architecture (not the checkpoint directory,
+      // not a file probe — #2475's lesson) whether it is multimodal before
+      // installing the embedder's seam. Static storage; the pointer is stable.
+      const vllm::ModelRegistration* pooling_reg = nullptr;
       if (!archs.empty()) {
         try {
-          pooling_model =
-              vllm::ModelRegistry::Resolve(std::span<const std::string>(archs))
-                  .info.is_pooling_model;
+          const auto& reg =
+              vllm::ModelRegistry::Resolve(std::span<const std::string>(archs));
+          if (reg.info.is_pooling_model) {
+            pooling_model = true;
+            pooling_reg = &reg;
+          }
         } catch (const std::exception&) {
           pooling_model = false;  // unknown arch: the text path diagnoses
+        }
+        // `--runner pooling`: the task selector for checkpoints whose arch
+        // string is SHARED between the generative and embedding variants
+        // (Qwen3-VL: one `architectures` value for both; upstream vLLM
+        // disambiguates with runner=pooling + --convert embed). Resolving the
+        // "<arch>Embedding" row here is the DISPATCH-side mirror of the
+        // loader-side override in EngineParams::runner_pooling — both must
+        // agree or the server would serve the /v1/embeddings routes over a
+        // generative registration. Unknown embedding row: the plain resolve
+        // stands (the text path diagnoses an unknown arch exactly as before).
+        // MODEL-MM-QWEN3-VL-RERANK: `--convert classify` swaps the suffix to
+        // the cross-encoder row; it is meaningful ONLY with the pooling
+        // runner (upstream arg_utils validates the same dependency — a
+        // generative server that silently ignored --convert classify would
+        // be serving chat behind a rerank flag).
+        if (args.convert == "classify" && args.runner != "pooling") {
+          std::cerr << "server: --convert classify requires --runner pooling "
+                       "(a generative server has no score head to convert to)\n";
+          Usage(argv[0], 2);
+        }
+        if (!pooling_model && args.runner == "pooling") {
+          try {
+            std::vector<std::string> candidates = archs;
+            candidates.insert(
+                candidates.begin(),
+                archs.front() + (args.convert == "classify" ? "Rerank"
+                                                             : "Embedding"));
+            const auto& reg = vllm::ModelRegistry::Resolve(
+                std::span<const std::string>(candidates));
+            if (reg.info.is_pooling_model) {
+              pooling_model = true;
+              pooling_reg = &reg;
+            }
+          } catch (const std::exception&) {
+            pooling_model = false;
+          }
         }
       }
       if (pooling_model) {
@@ -1731,6 +1817,19 @@ int VllmServerMain(int argc, char** argv) {
         // row that owns this dispatch.
         embed_params.offload_config = parsed_offload_config;
         embed_params.weight_residency = parsed_weight_residency;
+        // MODEL-MM-QWEN3-VL-EMBED: the two halves the pooling branch needs to
+        // reach a vision checkpoint, both copied from the text branch's
+        // handling — `--limit-mm-per-prompt` / `--language-model-only` ride
+        // the engine's MultiModalConfig (the seam folds them by min() against
+        // the architecture's ceiling, same as chat), and `--runner pooling`
+        // drives the loader-side registration selector (a default-false field
+        // leaves every non-pooling load byte-identical).
+        embed_params.multimodal = args.multimodal;
+        embed_params.runner_pooling = (args.runner == "pooling");
+        // MODEL-MM-QWEN3-VL-RERANK: the loader-side twin of the candidate
+        // suffix swap above — both must pick the same row (validated together
+        // at the dispatch site).
+        embed_params.convert_classify = (args.convert == "classify");
         auto loaded_embed = std::shared_ptr<vllm::entrypoints::LoadedEngine>(
             vllm::entrypoints::LoadedEngine::FromModelDir(args.model_dir,
                                                           embed_params));
@@ -1739,16 +1838,292 @@ int VllmServerMain(int argc, char** argv) {
         oai::ApiServer embed_server(embed_models, vllm::Version());
         auto embed_mutex = std::make_shared<std::mutex>();
         auto embed_counter = std::make_shared<std::atomic<uint64_t>>(0);
+        // MODEL-MM-QWEN3-VL-EMBED: when the resolved pooling registration
+        // DECLARES multimodal support, install the SAME per-architecture chat
+        // seam /v1/chat/completions uses — the one owner of the processor,
+        // the placeholder expansion, and the image codec — so an object
+        // `input` carrying media parts reaches the model through the chat
+        // path's machinery and not a re-grown one (#2475). The seam is keyed
+        // on the GENERATIVE arch name: the embedding row's key carries the
+        // "Embedding" suffix the runner selector prepends, so strip it before
+        // the lookup. A declared-mm arch with no registered factory installs
+        // MakeRefusingMultiModalChatFn: media inputs get HTTP 400 naming the
+        // architecture, text inputs still flow to the tokenize path — never a
+        // silent text answer under a success log.
+        std::shared_ptr<oai::MultiModalChatSeam> mm_seam;
+        // The chat-template prompt fn, shared with the seam below. The
+        // rerank seam needs it for a reason the embedder does not: a
+        // text-only query/document pair makes chat_fn return nullopt BY
+        // CONTRACT (no media to own) — and the rerank score is defined on
+        // the templated judge prompt, so the fallback must RENDER the pair
+        // (same template, same generation-prompt tail), never score bare
+        // text.
+        oai::ChatPromptFn embed_prompt_fn;
+        if (pooling_reg != nullptr && pooling_reg->info.supports_multimodal) {
+          std::string seam_arch(pooling_reg->architecture);
+          // MODEL-MM-QWEN3-VL-EMBED / -RERANK: the pooler rows are keyed by
+          // a SUFFIX on the generative arch string, but the MM-CHAT seam is
+          // registered under the generative arch (one processor/chat fn per
+          // architecture — the pooling rows reuse the SAME tower, so the
+          // SAME processor). Strip the row suffix back off before the seam
+          // lookup, for either row: "…Embedding" and "…Rerank" both map to
+          // "…ForConditionalGeneration".
+          constexpr std::string_view kRowSuffixes[] = {"Embedding", "Rerank"};
+          for (std::string_view suffix : kRowSuffixes) {
+            if (seam_arch.size() > suffix.size() &&
+                seam_arch.compare(seam_arch.size() - suffix.size(),
+                                  suffix.size(), suffix) == 0) {
+              seam_arch.resize(seam_arch.size() - suffix.size());
+              break;
+            }
+          }
+          oai::MultiModalChatContext mm_ctx;
+          mm_ctx.architecture = seam_arch;
+          mm_ctx.model_dir = PathUtf8(dir);
+          mm_ctx.config_path = config_path;
+          mm_ctx.served_model_name = served_model_name;
+          mm_ctx.tokenizer = &loaded_embed->tokenizer();
+          // The same template selection the chat branch runs: config first,
+          // GGUF metadata second, T0 fallback last. Embedding checkpoints ship
+          // the chat template in tokenizer_config.json — the pooler consumes
+          // the templated prompt (1_Pooling include_prompt), so this is not
+          // optional cosmetics.
+          std::string template_source;
+          const std::string embed_chat_template =
+              vllm::entrypoints::LoadChatTemplateForModel(
+                  tokenizer_config_path, args.model_dir, template_source);
+          const auto& embed_tok = loaded_embed->tokenizer();
+          const std::string bos = embed_tok.BosId() >= 0
+                                      ? embed_tok.Decode({embed_tok.BosId()})
+                                      : "";
+          const std::string eos = embed_tok.EosId() >= 0
+                                      ? embed_tok.Decode({embed_tok.EosId()})
+                                      : "";
+          mm_ctx.prompt_fn = vllm::entrypoints::MakeChatTemplatePromptFn(
+              embed_chat_template, bos, eos,
+              vllm::entrypoints::DefaultChatTemplateKwargs(
+                  args.enable_thinking));
+          embed_prompt_fn = mm_ctx.prompt_fn;  // rerank text-only render path
+          mm_ctx.codec = oai::DefaultImageCodec();
+          mm_ctx.mm_config = &loaded_embed->mm_config();
+          mm_ctx.config = &loaded_embed->config();
+          mm_ctx.mmproj_path = args.mmproj_path;
+          mm_ctx.max_model_len = loaded_embed->max_model_len();
+          try {
+            mm_seam = std::make_shared<oai::MultiModalChatSeam>(
+                oai::MultiModalChatRegistry::MakeSeam(mm_ctx));
+            std::cerr << "server: pooling mm seam: " << mm_seam->detail
+                      << "\n";
+          } catch (const std::exception& e) {
+            oai::MultiModalChatSeam refusing;
+            refusing.chat_fn =
+                oai::MakeRefusingMultiModalChatFn(seam_arch, e.what());
+            refusing.detail =
+                std::string("refusing (no registered factory: ") + e.what() +
+                ")";
+            std::cerr << "server: pooling mm seam: " << refusing.detail
+                      << "\n";
+            mm_seam =
+                std::make_shared<oai::MultiModalChatSeam>(std::move(refusing));
+          }
+        }
+        if (args.convert == "classify") {
+          // MODEL-MM-QWEN3-VL-RERANK: the cross-encoder seam. One engine
+          // forward per (query, document) pair — the row serves one sequence
+          // per step by contract, so the loop is honest serialization behind
+          // the mutex, not a missed optimization. The prompt is the
+          // reference's own shape (scripts/qwen3_vl_reranker.py
+          // format_mm_instruction, which calls the MAIN chat template, not
+          // the additional reranker copy): a system turn with the judge
+          // sentence, a user turn carrying '<Instruct>: …', '<Query>:' +
+          // query parts, '\n<Document>:' + document parts (image before
+          // text per format_mm_content; an empty block answers "NULL"), and
+          // the generation prompt — the position whose hidden row the score
+          // is read from. The seam is REQUIRED here (an embed server can
+          // still answer text-only; a rerank rendered outside the chat
+          // template is not the prompt the checkpoint was trained to
+          // judge).
+          embed_server.set_rerank(
+              [loaded_embed, embed_mutex, embed_counter, mm_seam,
+               embed_prompt_fn](const oai::ApiServer::EmbedInput& query,
+                       const std::vector<oai::ApiServer::EmbedInput>& documents,
+                       int64_t& prompt_tokens) {
+                std::lock_guard<std::mutex> lock(*embed_mutex);
+                if (!mm_seam || !mm_seam->chat_fn) {
+                  throw std::runtime_error(
+                      "rerank: no multimodal chat seam is installed — the "
+                      "rerank prompt IS the chat template, and scoring "
+                      "unformatted text would answer a different question "
+                      "than the checkpoint was trained for (refusing)");
+                }
+                const char* kJudge =
+                    "Judge whether the Document meets the requirements based "
+                    "on the Query and the Instruct provided. Note that the "
+                    "answer can only be \"yes\" or \"no\".";
+                const char* kInstruct =
+                    "Given a search query, retrieve relevant candidates that "
+                    "answer the query.";
+                std::vector<float> scores;
+                scores.reserve(documents.size());
+                prompt_tokens = 0;
+                // ChatContentPart carries media fields beyond {type,text};
+                // build through the default constructor so the unused
+                // members stay default (a designated init that omits them
+                // is -Werror=missing-field-initializers here).
+                const auto text_part = [](std::string t) {
+                  oai::ChatContentPart p;
+                  p.type = "text";
+                  p.text = std::move(t);
+                  return p;
+                };
+                for (const oai::ApiServer::EmbedInput& doc : documents) {
+                  std::vector<oai::ChatContentPart> cp;
+                  cp.push_back(text_part(std::string("<Instruct>: ") + kInstruct));
+                  cp.push_back(text_part("<Query>:"));
+                  const auto append_block =
+                      [&cp, &text_part](const oai::ApiServer::EmbedInput& in) {
+                        bool any = false;
+                        if (in.parts.has_value()) {
+                          for (const oai::ChatContentPart& p : *in.parts) {
+                            cp.push_back(p);
+                            any = true;
+                          }
+                        } else if (!in.text.empty()) {
+                          cp.push_back(text_part(in.text));
+                          any = true;
+                        }
+                        if (!any) {
+                          cp.push_back(text_part("NULL"));
+                        }
+                      };
+                  append_block(query);
+                  cp.push_back(text_part("\n<Document>:"));
+                  append_block(doc);
+
+                  oai::ChatMessage sys;
+                  sys.role = "system";
+                  sys.content = kJudge;
+                  oai::ChatMessage usr;
+                  usr.role = "user";
+                  usr.content_parts = cp;
+                  // Joined text mirror (handlers echo it / a template that
+                  // ignores parts still sees the prose). `content` is an
+                  // optional<string> — build the join, then assign once.
+                  std::string joined;
+                  for (const oai::ChatContentPart& p : cp)
+                    if (p.type == "text") {
+                      if (!joined.empty()) joined += ' ';
+                      joined += p.text;
+                    }
+                  usr.content = std::move(joined);
+
+                  // Two prompt paths, one contract — the model must read the
+                  // TEMPLATED judge prompt either way:
+                  //  * media parts present: the seam owns the pair (it
+                  //    expands the image placeholders into the prompt and
+                  //    pairs them with the tower features);
+                  //  * text-only pair: chat_fn returns nullopt BY CONTRACT
+                  //    (nothing for it to own), so render the SAME template
+                  //    directly and take the ids from the tokenizer.
+                  std::vector<int32_t> ids;
+                  std::optional<vllm::multimodal::MultiModalInputs> mm_inputs;
+                  if (mm_seam && mm_seam->chat_fn) {
+                    mm_inputs = mm_seam->chat_fn({sys, usr});
+                  }
+                  if (mm_inputs.has_value()) {
+                    // Check IN PLACE — the ids must stay inside the mm for
+                    // the embed call (moving them out here handed the engine
+                    // an emptied MultiModalInputs).
+                    if (mm_inputs->prompt_token_ids.empty()) {
+                      throw std::runtime_error(
+                          "rerank: the pair rendered to an empty prompt");
+                    }
+                    prompt_tokens += static_cast<int64_t>(
+                        mm_inputs->prompt_token_ids.size());
+                  } else {
+                    if (!embed_prompt_fn) {
+                      throw std::runtime_error(
+                          "rerank: no chat-template prompt fn — a text-only "
+                          "pair cannot be scored from bare text (refusing)");
+                    }
+                    const std::string rendered =
+                        embed_prompt_fn({sys, usr}, /*add_generation_prompt=*/
+                                        true,
+                                        {}, {});
+                    ids = loaded_embed->tokenizer().EncodeWithSpecialTokens(
+                        rendered);
+                    if (ids.empty()) {
+                      throw std::runtime_error(
+                          "rerank: the pair rendered to an empty prompt");
+                    }
+                    prompt_tokens += static_cast<int64_t>(ids.size());
+                  }
+                  vllm::RequestOutput ro = mm_inputs.has_value()
+                      ? loaded_embed->engine().embed(
+                            std::move(*mm_inputs), vllm::PoolingParams{},
+                            "rr-" +
+                                std::to_string(embed_counter->fetch_add(1)))
+                      : loaded_embed->engine().embed(
+                            std::move(ids), vllm::PoolingParams{},
+                            "rr-" +
+                                std::to_string(embed_counter->fetch_add(1)));
+                  if (!ro.finished || !ro.pooling_output.has_value() ||
+                      ro.pooling_output->empty()) {
+                    throw std::runtime_error(
+                        "engine produced no pooled score row");
+                  }
+                  // The classify pooler emits ONE column per row: the
+                  // sigmoid'd yes-probability (the row width rule of
+                  // PoolerClassify, activations.cpp:52-55).
+                  scores.push_back(ro.pooling_output->at(0));
+                }
+                return scores;
+              });
+        } else {
         embed_server.set_embedder(
-            [loaded_embed, embed_mutex, embed_counter](
-                const std::vector<std::string>& inputs) {
+            [loaded_embed, embed_mutex, embed_counter, mm_seam](
+                const std::vector<oai::ApiServer::EmbedInput>& inputs) {
               // Serialize batches: the pooling path drives the SYNCHRONOUS
               // LLMEngine (async scheduling resolves OFF for pooling models).
               std::lock_guard<std::mutex> lock(*embed_mutex);
               oai::ApiServer::EmbeddingBatch batch;
-              for (const std::string& text : inputs) {
+              for (const oai::ApiServer::EmbedInput& in : inputs) {
+                // MODEL-MM-QWEN3-VL-EMBED: media-carrying inputs go through
+                // the per-arch seam, which pairs the placeholder-expanded ids
+                // with the mm_features (the chat path's contract), and then
+                // the engine's mm pooling entry point — the placeholder ids
+                // NEVER travel without their features. A seam that returns
+                // nullopt did not recognize the parts (text-only under the
+                // chat vocabulary): fall through and answer from the joined
+                // text, which the route always fills. A REFUSING seam throws
+                // InputValidationError -> HTTP 400 by name.
+                if (in.parts.has_value() && mm_seam && mm_seam->chat_fn) {
+                  oai::ChatMessage msg;
+                  msg.role = "user";
+                  msg.content_parts = *in.parts;
+                  msg.content = in.text;
+                  auto mm_inputs = mm_seam->chat_fn({msg});
+                  if (mm_inputs.has_value()) {
+                    if (mm_inputs->prompt_token_ids.empty()) {
+                      throw std::runtime_error(
+                          "multimodal input rendered to an empty prompt");
+                    }
+                    batch.prompt_tokens += static_cast<int64_t>(
+                        mm_inputs->prompt_token_ids.size());
+                    vllm::RequestOutput ro = loaded_embed->engine().embed(
+                        std::move(*mm_inputs), vllm::PoolingParams{},
+                        "embd-" +
+                            std::to_string(embed_counter->fetch_add(1)));
+                    if (!ro.finished || !ro.pooling_output.has_value()) {
+                      throw std::runtime_error(
+                          "engine produced no pooled output");
+                    }
+                    batch.embeddings.push_back(std::move(*ro.pooling_output));
+                    continue;
+                  }
+                }
                 std::vector<int32_t> ids =
-                    loaded_embed->tokenizer().EncodeWithSpecialTokens(text);
+                    loaded_embed->tokenizer().EncodeWithSpecialTokens(in.text);
                 if (ids.empty()) {
                   throw std::runtime_error(
                       "input tokenized to an empty prompt");
@@ -1765,6 +2140,7 @@ int VllmServerMain(int argc, char** argv) {
               }
               return batch;
             });
+        }
         std::cerr << "server: listening on http://" << args.host << ":"
                   << args.port << "\n";
         vllm::platform::ConsoleShutdown shutdown_on_signal(

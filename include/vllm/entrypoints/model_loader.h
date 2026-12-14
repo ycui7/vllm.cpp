@@ -337,6 +337,26 @@ struct EngineParams {
   // before any path or config I/O, and its message begins `--mmproj: a
   // multimodal projector attaches to a .gguf language file`.
   std::string mmproj_path;
+
+  // MODEL-MM-QWEN3-VL-EMBED: vLLM's `--runner pooling` (cli_args.py:1141;
+  // the pooling entry point of engine/arg_utils.py:1470). When true,
+  // LoadedEngine::FromModelDir front-inserts "<arch>Embedding" into the
+  // registry candidate list — the shape of upstream's `runner=pooling` +
+  // `--convert embed` pair, where the embedding variant of a SHARED arch
+  // string (Qwen3VLForConditionalGeneration is both the chat and the
+  // embedding checkpoint's architectures value) resolves through the task
+  // selector instead of a distinct arch. Default false: every existing load
+  // resolves byte-identically.
+  bool runner_pooling = false;
+
+  // MODEL-MM-QWEN3-VL-RERANK: upstream's `--convert classify`
+  // (cli_args.py:1142, the pair partner of `runner=pooling`). Only consulted
+  // when `runner_pooling` is set: it front-inserts "<arch>Rerank" instead of
+  // "<arch>Embedding" into the candidate list — the cross-encoder sibling
+  // row of a shared arch string (the Qwen3-VL reranker checkpoint carries
+  // the same `architectures` value as the chat and embedding checkpoints).
+  // Default false: the embedding selector is byte-identical.
+  bool convert_classify = false;
 };
 
 // The shared queue-selection seam used by every LoadedEngine construction

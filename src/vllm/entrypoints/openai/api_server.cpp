@@ -638,6 +638,94 @@ ApiServer::DispatchResult ApiServer::handle_audio_sas(
 }
 #endif
 
+namespace {
+
+// One content part in the OpenAI chat vocabulary (the ChatContentPart the
+// per-arch seam consumes). Returns false on a malformed part so the CALLER
+// can refuse BY NAME — a half-parsed media part is a silent placeholder
+// forward if it slips through.
+bool ParseEmbedContentPart(const nlohmann::json& p, ChatContentPart* out) {
+  if (!p.is_object()) return false;
+  out->type = p.contains("type") && p["type"].is_string()
+                 ? p["type"].get<std::string>()
+                 : std::string("text");
+  if (out->type == "text") {
+    if (!p.contains("text") || !p["text"].is_string()) return false;
+    out->text = p["text"].get<std::string>();
+    return true;
+  }
+  if (out->type == "image_url") {
+    if (!p.contains("image_url") || !p["image_url"].is_object() ||
+        !p["image_url"].contains("url") || !p["image_url"]["url"].is_string())
+      return false;
+    out->url = p["image_url"]["url"].get<std::string>();
+    return true;
+  }
+  return false;  // unknown part type: refused, never guessed
+}
+
+// Parses ONE input VALUE — string | {text,image} | {content:[parts]} — into
+// an EmbedInput, joining the text spans so a server WITHOUT an mm seam (or a
+// seam that returns nullopt) still answers the text honestly instead of from
+// an empty prompt. Shared by /v1/embeddings (`input` items —
+// MODEL-MM-QWEN3-VL-EMBED) and /v1/rerank (`query` / `documents` items —
+// MODEL-MM-QWEN3-VL-RERANK): a rerank document IS an embed input wearing a
+// different hat, and the two routes must not drift on what is accepted or
+// refused. `err`, on failure, is a clause completing "<field> must be ...".
+bool ParseEmbedInputValue(const nlohmann::json& item,
+                          ApiServer::EmbedInput* out, std::string* err) {
+  if (item.is_string()) {
+    out->text = item.get<std::string>();
+    return true;
+  }
+  if (!item.is_object()) {
+    *err =
+        "must be a string, an array of strings, or an "
+        "array of {text,image} / {content:[parts]} objects";
+    return false;
+  }
+  std::vector<ChatContentPart> parts;
+  if (item.contains("text") && item["text"].is_string() &&
+      item.contains("image") && item["image"].is_string()) {
+    ChatContentPart t;
+    t.type = "text";
+    t.text = item["text"].get<std::string>();
+    ChatContentPart img;
+    img.type = "image_url";
+    img.url = item["image"].get<std::string>();
+    parts.push_back(std::move(t));
+    parts.push_back(std::move(img));
+  } else if (item.contains("content") && item["content"].is_array()) {
+    for (const nlohmann::json& p : item["content"]) {
+      ChatContentPart part;
+      if (!ParseEmbedContentPart(p, &part)) {
+        *err = "object content part must be a {type:text,"
+               "text} or {type:image_url,image_url:{url}} "
+               "object";
+        return false;
+      }
+      parts.push_back(std::move(part));
+    }
+    if (parts.empty()) {
+      *err = "object content must contain at least one part";
+      return false;
+    }
+  } else {
+    *err = "object must be {text,image} or "
+           "{content:[parts]}";
+    return false;
+  }
+  out->parts = std::move(parts);
+  for (const ChatContentPart& part : *out->parts)
+    if (part.type == "text") {
+      if (!out->text.empty()) out->text += ' ';
+      out->text += part.text;
+    }
+  return true;
+}
+
+}  // namespace
+
 ApiServer::DispatchResult ApiServer::handle_embeddings(
     const std::string& request_body) const {
   // Mirror of vLLM pooling/embed/api_router.py:28 `create_embedding` over the
@@ -687,28 +775,39 @@ ApiServer::DispatchResult ApiServer::handle_embeddings(
   // input: ONE string or an ARRAY of strings (embed/protocol.py:34
   // EmbeddingCompletionRequest via CompletionRequestMixin). Token-array
   // inputs are a NAMED residual.
-  std::vector<std::string> inputs;
   if (!body.contains("input")) {
     return MakeError(400, "BadRequestError", "input is required");
   }
+  std::vector<EmbedInput> inputs;
   if (body["input"].is_string()) {
-    inputs.push_back(body["input"].get<std::string>());
-  } else if (body["input"].is_array()) {
-    for (const nlohmann::json& item : body["input"]) {
-      if (!item.is_string()) {
-        return MakeError(400, "BadRequestError",
-                         "input must be a string or an array of strings "
-                         "(token-array inputs are a named residual)");
-      }
-      inputs.push_back(item.get<std::string>());
+    EmbedInput in;
+    std::string err;
+    if (!ParseEmbedInputValue(body["input"], &in, &err)) {
+      return MakeError(400, "BadRequestError", "input " + err);
     }
-    if (inputs.empty()) {
+    inputs.push_back(std::move(in));
+  } else if (body["input"].is_array()) {
+    if (body["input"].empty()) {
       return MakeError(400, "BadRequestError",
                        "input must contain at least one string");
     }
+    for (const nlohmann::json& item : body["input"]) {
+      EmbedInput in;
+      std::string err;
+      // MODEL-MM-QWEN3-VL-EMBED: object input items — the vLLM
+      // pooling-request shapes the fleet's KB clients send today:
+      //   {"text": "...", "image": "<data-uri|url>"}   (offline pair)
+      //   {"content": [ {type:text|image_url,...}, ... ]}  (message style)
+      // The parts are handed to the embedder verbatim; only a seam that
+      // recognizes them can turn them into a multimodal request.
+      if (!ParseEmbedInputValue(item, &in, &err)) {
+        return MakeError(400, "BadRequestError", "input " + err);
+      }
+      inputs.push_back(std::move(in));
+    }
   } else {
     return MakeError(400, "BadRequestError",
-                     "input must be a string or an array of strings");
+                     "input must be a string or an array");
   }
 
   try {
@@ -738,6 +837,127 @@ ApiServer::DispatchResult ApiServer::handle_embeddings(
         {"usage",
          nlohmann::json{{"prompt_tokens", batch.prompt_tokens},
                         {"total_tokens", batch.prompt_tokens}}},
+    }.dump();
+    return r;
+  } catch (const std::exception& e) {
+    return MakeError(500, "InternalServerError", e.what());
+  }
+}
+
+// MODEL-MM-QWEN3-VL-RERANK: POST /v1/rerank — the cross-encoder sibling of
+// /v1/embeddings. Request shape is vLLM's rerank contract
+// ({model?, query, documents[], top_n?, return_documents?}) — the same
+// shapes the fleet's rerank clients send today (a document may carry one
+// image, exactly like an embed input). One seam call scores the whole list;
+// the seam owns the engine forward (one forward per document — the row
+// serves one sequence per step BY CONTRACT, so there is no batching to
+// fake), and the handler owns order, top_n and the response shape.
+ApiServer::DispatchResult ApiServer::handle_rerank(
+    const std::string& request_body) const {
+  if (!reranker_) {
+    // The route table does not register this route without the seam; the
+    // refusal stays for hand-driven callers.
+    return MakeError(500, "InternalServerError",
+                     "The model does not support Rerank API");
+  }
+  nlohmann::json body;
+  try {
+    body = nlohmann::json::parse(request_body);
+  } catch (const std::exception& e) {
+    return MakeError(400, "BadRequestError",
+                     std::string("invalid JSON body: ") + e.what());
+  }
+  if (!body.is_object()) {
+    return MakeError(400, "BadRequestError", "request body must be an object");
+  }
+  if (body.contains("model") && body["model"].is_string() &&
+      !models_.is_base_model(body["model"].get<std::string>())) {
+    return MakeError(404, "NotFoundError",
+                     "The model `" + body["model"].get<std::string>() +
+                         "` does not exist.");
+  }
+  if (!body.contains("query")) {
+    return MakeError(400, "BadRequestError", "query is required");
+  }
+  EmbedInput query;
+  std::string err;
+  if (!ParseEmbedInputValue(body["query"], &query, &err)) {
+    return MakeError(400, "BadRequestError", "query " + err);
+  }
+  if (!body.contains("documents") || !body["documents"].is_array() ||
+      body["documents"].empty()) {
+    return MakeError(400, "BadRequestError",
+                     "documents is required and must be a non-empty array");
+  }
+  std::vector<EmbedInput> documents;
+  documents.reserve(body["documents"].size());
+  for (size_t i = 0; i < body["documents"].size(); ++i) {
+    EmbedInput doc;
+    std::string derr;
+    if (!ParseEmbedInputValue(body["documents"][i], &doc, &derr)) {
+      return MakeError(400, "BadRequestError",
+                       "document " + std::to_string(i) + " " + derr);
+    }
+    documents.push_back(std::move(doc));
+  }
+  // top_n: vLLM's optional positive int; absent => return all documents.
+  int64_t top_n = -1;
+  if (body.contains("top_n") && !body["top_n"].is_null()) {
+    if (!body["top_n"].is_number_integer() ||
+        body["top_n"].get<int64_t>() < 1) {
+      return MakeError(400, "BadRequestError",
+                       "top_n must be an integer >= 1");
+    }
+    top_n = body["top_n"].get<int64_t>();
+  }
+  // return_documents: default TRUE (the Jina/Cohere visible behavior the
+  // fleet's clients read back).
+  bool return_documents = true;
+  if (body.contains("return_documents") &&
+      body["return_documents"].is_boolean()) {
+    return_documents = body["return_documents"].get<bool>();
+  }
+
+  try {
+    int64_t prompt_tokens = 0;
+    const std::vector<float> scores = reranker_(query, documents, prompt_tokens);
+    if (scores.size() != documents.size()) {
+      return MakeError(500, "InternalServerError",
+                       "reranker returned a mismatched batch");
+    }
+    // Rank by score, DESCENDING, stable so ties keep submission order; the
+    // ORIGINAL index rides along (vLLM's results[].index semantics).
+    std::vector<size_t> order(documents.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t a, size_t b) { return scores[a] > scores[b]; });
+    if (top_n >= 0 && static_cast<size_t>(top_n) < order.size()) {
+      order.resize(static_cast<size_t>(top_n));
+    }
+    nlohmann::json results = nlohmann::json::array();
+    for (size_t rank = 0; rank < order.size(); ++rank) {
+      const size_t idx = order[rank];
+      nlohmann::json entry{
+          {"index", static_cast<int64_t>(idx)},
+          {"relevance_score", R4(scores[idx])},
+      };
+      if (return_documents) {
+        // The joined text the parser built; media is not echoed (a raw-RGB
+        // base64 blob is not a document rendering — vLLM echoes decoded
+        // text only).
+        entry["document"] = nlohmann::json{{"text", documents[idx].text}};
+      }
+      results.push_back(std::move(entry));
+    }
+    static std::atomic<uint64_t> rerank_counter{0};
+    DispatchResult r;
+    r.body = nlohmann::json{
+        {"id", "rerank-" + std::to_string(rerank_counter.fetch_add(1))},
+        {"model", models_.model_name()},
+        {"object", "list"},
+        {"results", std::move(results)},
+        {"usage", nlohmann::json{{"prompt_tokens", prompt_tokens},
+                                 {"total_tokens", prompt_tokens}}},
     }.dump();
     return r;
   } catch (const std::exception& e) {
@@ -1796,6 +2016,18 @@ void ApiServer::register_routes() {
                 [this, write](const httplib::Request& req,
                               httplib::Response& res) {
                   write(handle_embeddings(req.body), res);
+                });
+  }
+
+  if (reranker_) {
+    // Rerank (MODEL-MM-QWEN3-VL-RERANK). Registered ONLY when the rerank
+    // seam is attached — the same task-conditional discipline as /v1/embeddings
+    // above, so an embedding server answers 404 at the route table and a
+    // text server never sees this route.
+    server.Post("/v1/rerank",
+                [this, write](const httplib::Request& req,
+                              httplib::Response& res) {
+                  write(handle_rerank(req.body), res);
                 });
   }
 

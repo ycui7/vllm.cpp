@@ -1327,4 +1327,14 @@ const ModelFactory kQwen4ExpFactory{
 REGISTER_VLLM_MODEL(qwen4_exp, "Qwen4ExpForConditionalGeneration",
                     kQwen4ExpFactory, kQwen4ExpInfo)
 
+// The official December release spells the SAME architecture
+// `Qwen4MoeForConditionalGeneration` in its HF `architectures` field
+// (ukisai/Swift-Qwen4-35B-A3B-GGUF, config.json @ 2026-12-13); the engine
+// row is identical, so the official name ALIASES to it rather than
+// duplicating the factory. A checkpoint that claims the name but diverges
+// in tensor layout dies in the GGUF loader's name-resolved lookup, not
+// silently.
+REGISTER_VLLM_MODEL(qwen4_moe, "Qwen4MoeForConditionalGeneration",
+                    kQwen4ExpFactory, kQwen4ExpInfo)
+
 }  // namespace vllm

@@ -332,7 +332,20 @@ ModelRegistry::OutOfTreeSupportedModels() {
 
 std::unique_ptr<LoadedModel> ModelRegistry::Load(const HfConfig& config,
                                                  const ModelSource& source) {
-  const ModelRegistration& registration = Resolve(config);
+  return Load(Resolve(config), config, source);
+}
+
+// MODEL-MM-QWEN3-VL-EMBED: the explicit-registration arm. A caller that has
+// resolved a registration for a purpose BEYOND construction (the server's
+// `--runner pooling` selector resolves one for the dispatch, the placement
+// plan and the offload guards) must not have the construction re-resolve from
+// the raw `config.architectures` — two resolvers that can disagree is how a
+// server ends up serving an embedding dispatch around a generative model.
+// The delegating overload above keeps every existing caller resolving exactly
+// as before.
+std::unique_ptr<LoadedModel> ModelRegistry::Load(
+    const ModelRegistration& registration, const HfConfig& config,
+    const ModelSource& source) {
   // MODEL-FP8-BLOCK-WEIGHT (#1189 M3), narrowing FIX-FP8-BLOCKWISE-REFUSAL
   // (#1166): the block-wise (fine-grained) FP8 config is READ and VALIDATED
   // here, before any weight loader runs, and only what this build cannot

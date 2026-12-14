@@ -19,6 +19,8 @@
 // qwen3_vl.py forward — see qwen3_vl.h / qwen3_vl.cpp for the port map.
 #include "vllm/model_executor/models/model_registry.h"
 
+#include <cstdint>  // MODEL-MM-QWEN3-VL-RERANK: bf16 score-row decoding
+#include <cstring>  // MODEL-MM-QWEN3-VL-RERANK: memcpy (bf16 -> f32)
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -27,6 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include "vllm/model_executor/layers/pooler/dispatch_pooler.h"  // MODEL-MM-QWEN3-VL-EMBED
+#include "vllm/model_executor/layers/pooler/pooler_config.h"
 #include "vllm/model_executor/model_loader/safetensors_reader.h"
 #include "vllm/model_executor/models/interfaces.h"  // #607 L3 kVisionTowerStageName
 #include "vllm/model_executor/models/qwen3_5.h"         // ForwardLogits (shared carrier)
@@ -56,7 +60,7 @@ inline constexpr ModelInfo kQwen3VLInfo{
     .score_type = "bi-encoder",
 };
 
-class Qwen3VLLoadedModel final : public LoadedModel {
+class Qwen3VLLoadedModel : public LoadedModel {
  public:
   Qwen3VLLoadedModel(const ModelRegistration& registration, Qwen3VLWeights weights)
       : LoadedModel(registration),
@@ -527,6 +531,353 @@ const ModelFactory kQwen3VLFactory{
     .embed_mm_consumes_device_token_ids = true,
 };
 
+// ── MODEL-MM-QWEN3-VL-EMBED: the pooling registration ───────────────────────
+//
+// Qwen/Qwen3-VL-Embedding-2B ships `architectures:
+// ["Qwen3VLForConditionalGeneration"]` — the SAME arch string as the
+// generative checkpoint — and upstream vLLM resolves it with `runner=pooling`
+// (EngineArgs), which enters `_EMBEDDING_MODELS`/`--convert embed` and wraps
+// the class with `as_embedding_model` (adapters.py:230-261): the output layer
+// is replaced by a missing-layer stage, the model forward returns hidden
+// states, and `self.pooler = DispatchPooler.for_embedding(pooler_config)` with
+// LAST sequence pooling (interfaces_base.py:160). This registration is the
+// engine-side mirror of that wrapper, spelled the way `LlamaModel` already
+// spells it in llama_embedding_registry.cpp — same pooler construction, same
+// host [rows, hidden] carrier contract (vocab := hidden_size, pool_tokens
+// reads exec_state_.logits.vocab as the width).
+//
+// WHY A SECOND KEY INSTEAD OF A FLAG ON THE SAME REGISTRATION:
+// ModelRegistry::Resolve is a first-exact-match scan (model_registry.cpp),
+// so the generative row must stay byte-identical under its own key. The task
+// selector is `EngineParams::runner_pooling` (server `--runner pooling`),
+// which front-inserts this key into the candidate arch list — the exact shape
+// of upstream's runner=pooling + --convert embed pair.
+//
+// The load / prepare / encode_mm / embed_mm / mrope hooks are REUSED
+// verbatim from the generative row: the embedding checkpoint carries the same
+// `model.visual.*` tower (the FP8/NVFP4 community releases exclude it from
+// quantization precisely because it is shared), and the merged-embedding
+// pipeline is bit-identical to the gated chat path by construction.
+class Qwen3VLEmbedLoadedModel final : public Qwen3VLLoadedModel {
+ public:
+  // The row's output head. kEmbed is the bi-encoder (the embedding
+  // checkpoint's L2-normalized vector); kClassifyYesNo is the cross-encoder
+  // (the reranker checkpoint's single `yes`-probability score). Both live on
+  // this one class because they share EVERYTHING else — the identical
+  // pooling forward below answers both; only the pooler tail differs.
+  enum class Head { kEmbed, kClassifyYesNo };
+
+  Qwen3VLEmbedLoadedModel(const ModelRegistration& registration,
+                          Qwen3VLWeights weights, Head head)
+      : Qwen3VLLoadedModel(registration, std::move(weights)), head_(head) {
+    if (head == Head::kEmbed) {
+      pooler_ = DispatchPooler::ForEmbedding(PoolerConfig{},
+                                             SequencePoolingType::kLast);
+      return;
+    }
+    // Cross-encoder tail = the reference get_binary_linear +
+    // compute_scores (scripts/qwen3_vl_reranker.py): the LAST token's hidden
+    // row, dotted with (row[yes] − row[no]) of the tied lm_head, then a
+    // sigmoid. PoolerForClassify's default activation applies the sigmoid
+    // for exactly this reason: PoolerClassify with unset num_labels falls
+    // back to the row width (activations.cpp:52-55), and the classifier
+    // below emits one column — sigmoid, not softmax-over-one. Passing
+    // act_fn=nullptr therefore lands on the reference's activation without
+    // restating it.
+    score_ = std::make_shared<ScoreRows>();
+    std::shared_ptr<ScoreRows> st = score_;
+    pooler_ = DispatchPooler::ForSeqCls(
+        PoolerConfig{}, SequencePoolingType::kLast,
+        [st](const PooledData& in) -> PooledData {
+          if (!st->ready) {
+            throw std::runtime_error(
+                "Qwen3-VL rerank: the classifier ran before the yes/no score "
+                "rows were installed by the loader — refusing rather than "
+                "scoring every document from zeros");
+          }
+          VT_CHECK(in.cols == static_cast<int64_t>(st->w.size()),
+                   "Qwen3-VL rerank classifier: pooled width " +
+                       std::to_string(in.cols) + " != score row width " +
+                       std::to_string(st->w.size()) + " — the checkpoint's "
+                       "hidden_size and its stored head rows disagree");
+          PooledData out;
+          out.rows = in.rows;
+          out.cols = 1;
+          out.data.assign(static_cast<size_t>(in.rows), 0.0f);
+          for (int64_t r = 0; r < in.rows; ++r) {
+            double acc = 0.0;  // host accumulation, one pooled row per request
+            for (int64_t c = 0; c < in.cols; ++c) {
+              acc += static_cast<double>(in.At(r, c)) *
+                     static_cast<double>(st->w[static_cast<size_t>(c)]);
+            }
+            out.data[static_cast<size_t>(r)] = static_cast<float>(acc);
+          }
+          return out;
+        },
+        /*act_fn=*/nullptr);
+  }
+
+  const Pooler* pooler() const override { return pooler_.get(); }
+
+  // See the base declaration (model_registry.h). Reads the two bf16 rows
+  // out of the SAME host bytes the embed lookup / logits GEMM read — no
+  // second copy of any weight, just 2*H floats.
+  void EnableRerankScoring(int32_t yes_token_id, int32_t no_token_id) override {
+    if (head_ != Head::kClassifyYesNo) {
+      throw std::runtime_error(
+          "Qwen3-VL pooling row: EnableRerankScoring called on the embedding "
+          "head — the registration is the wrong row for this request");
+    }
+    if (score_->ready) return;  // one install per engine; idempotent
+    // The reference reads `lm_head.weight`. This checkpoint is TIED
+    // (tie_word_embeddings: true), and the shared qwen3 dense loader stores
+    // a tied head exactly once — as embed_tokens [vocab, H] row-major bf16
+    // (qwen3.h:130) — leaving lm_head default-constructed. Prefer the real
+    // head when an un-tied release carries one, so we score from the same
+    // tensor the reference scores from either way.
+    const OwnedTensor& lm = weights().text.lm_head;
+    const OwnedTensor& emb = weights().text.embed_tokens;
+    const bool use_head = lm.rank == 2 && lm.bytes.size() > 0;
+    const OwnedTensor& src = use_head ? lm : emb;
+    // embed_tokens is [vocab, H] rows; lm_head is stored Matmul-B [H, vocab].
+    const int64_t vocab = use_head ? src.shape[1] : src.shape[0];
+    const int64_t H = use_head ? src.shape[0] : src.shape[1];
+    VT_CHECK(src.dtype == vt::DType::kBF16,
+             std::string("Qwen3-VL rerank: the score rows would come from a ") +
+                 (use_head ? "lm_head" : "embed_tokens") +
+                 " tensor that is not bf16 — the shared qwen3 loader stores "
+                 "it bf16; refusing to decode bytes under a guessed dtype");
+    VT_CHECK(vocab > 0 && H > 0,
+             "Qwen3-VL rerank: the stored score tensor has no shape");
+    VT_CHECK(yes_token_id >= 0 && no_token_id >= 0 &&
+                 yes_token_id < vocab && no_token_id < vocab,
+             "Qwen3-VL rerank: the tokenizer's yes/no ids exceed the stored "
+             "head vocab");
+    const uint8_t* b = src.bytes.data();
+    const size_t vocab_u = static_cast<size_t>(vocab);
+    const size_t H_u = static_cast<size_t>(H);
+    const auto row_value = [&](int32_t tok, int64_t c) -> float {
+      // bf16 = the top 16 bits of the f32, little-endian on disk and here.
+      const size_t off =
+          use_head
+              ? static_cast<size_t>(c) * vocab_u + static_cast<size_t>(tok)
+              : static_cast<size_t>(tok) * H_u + static_cast<size_t>(c);
+      const uint16_t bits = static_cast<uint16_t>(b[off * 2]) |
+                            static_cast<uint16_t>(b[off * 2 + 1]) << 8;
+      uint32_t u = static_cast<uint32_t>(bits) << 16;
+      float f = 0.0f;
+      std::memcpy(&f, &u, 4);
+      return f;
+    };
+    std::vector<float> w(static_cast<size_t>(H));
+    for (int64_t c = 0; c < H; ++c) {
+      w[static_cast<size_t>(c)] =
+          row_value(yes_token_id, c) - row_value(no_token_id, c);
+    }
+    score_->w = std::move(w);
+    score_->ready = true;
+  }
+
+ private:
+  struct ScoreRows {
+    bool ready = false;
+    std::vector<float> w;
+  };
+  Head head_;
+  std::shared_ptr<ScoreRows> score_;
+  std::unique_ptr<DispatchPooler> pooler_;
+};
+
+std::unique_ptr<LoadedModel> LoadQwen3VLEmbedding(
+    const ModelRegistration& registration, const HfConfig& config,
+    const ModelSource& source) {
+  if (source.kind != ModelSource::Kind::kSafetensors) {
+    throw std::runtime_error(
+        "Model architecture Qwen3VLForConditionalGenerationEmbedding does not "
+        "support GGUF weights (the clip-mmproj image path is #821; the "
+        "embedding server loads the safetensors checkpoint)");
+  }
+  if (source.safetensors == nullptr) {
+    throw std::runtime_error("safetensors model source is empty");
+  }
+  // The vision tower rides along exactly as in the generative load: LAST
+  // pooling over an image request still needs encode_mm to run the tower.
+  return std::make_unique<Qwen3VLEmbedLoadedModel>(
+      registration,
+      LoadQwen3VLWeights(*source.safetensors, config, source.multimodal),
+      Qwen3VLEmbedLoadedModel::Head::kEmbed);
+}
+
+// MODEL-MM-QWEN3-VL-RERANK: the cross-encoder sibling. The load is the
+// embedding load verbatim — the reranker checkpoint carries the SAME
+// `model.visual.*` tower and the SAME tied head (its scores ARE two rows of
+// that head, installed post-load by EnableRerankScoring), so only the
+// output head differs. The vision requirement is stronger here than for the
+// embedding row: a document may be an image, so the tower is not optional.
+std::unique_ptr<LoadedModel> LoadQwen3VLRerank(
+    const ModelRegistration& registration, const HfConfig& config,
+    const ModelSource& source) {
+  if (source.kind != ModelSource::Kind::kSafetensors) {
+    throw std::runtime_error(
+        "Model architecture Qwen3VLForConditionalGenerationRerank does not "
+        "support GGUF weights (the clip-mmproj image path is #821; the "
+        "reranker server loads the safetensors checkpoint)");
+  }
+  if (source.safetensors == nullptr) {
+    throw std::runtime_error("safetensors model source is empty");
+  }
+  return std::make_unique<Qwen3VLEmbedLoadedModel>(
+      registration,
+      LoadQwen3VLWeights(*source.safetensors, config, source.multimodal),
+      Qwen3VLEmbedLoadedModel::Head::kClassifyYesNo);
+}
+
+// The ONE pooling forward, shared by both heads: it returns the LAST
+// token's hidden row (the carrier `vocab` fields as hidden_size), and the
+// model-owned pooler turns that row into an embedding or a score. Batch
+// refusal, pairing checks and the text-only arm are identical for the two
+// rows, so a second copy of this function would only be a second chance to
+// let them drift.
+ForwardLogits ForwardQwen3VLPooling(LoadedModel& model,
+                                    const ModelForwardInput& input,
+                                    const char* arch_name) {
+  auto& vl = ModelAs<Qwen3VLLoadedModel>(model, arch_name);
+  // One pooled row per step: both arms below return exactly the LAST token's
+  // hidden, and the scheduler's pooling-stop / PoolingRunner row-gather are
+  // only correct at one request per step. The factory sets
+  // `serves_one_sequence_per_step`, which is what makes the scheduler honor
+  // this by construction; the check keeps a hand-driven caller honest.
+  VT_CHECK(input.num_reqs <= 1,
+           "Qwen3-VL pooling serves one request per step: this registered "
+           "forward returns only the LAST token's hidden row and does not "
+           "read logits_indices, so a batched step cannot be answered "
+           "correctly. Run the server with --max-num-seqs 1 for this "
+           "architecture.");
+  const int64_t H = input.config.hidden_size;
+  const Qwen3VLCosSinCache& cos_sin = vl.CosSinCache(input.queue, input.config);
+  std::vector<float> hidden;
+  if (input.mm.has_value()) {
+    const MultiModalForwardInput& mm = *input.mm;
+    // Pairing checks are the generative forward's, verbatim: null merged
+    // handles and a half-declared DeepStack are refused BY NAME, never
+    // silently answered wrong.
+    VT_CHECK(mm.inputs_embeds.data != nullptr && mm.positions3.data != nullptr,
+             "Qwen3-VL mm pooling forward: null merged-embeds / positions3 device "
+             "handle on ModelForwardInput.mm");
+    VT_CHECK(mm.deepstack_levels == 0 || mm.deepstack.data != nullptr,
+             "Qwen3-VL mm pooling forward: MultiModalForwardInput.deepstack_levels "
+             "is non-zero but .deepstack carries no device buffer. Set BOTH "
+             "fields or NEITHER.");
+    // HOST carrier only: pool_tokens VT_CHECKs `!fl.on_device()`, so the
+    // gather_logits device arm the generative forward offers is not applicable
+    // here and is not taken.
+    const int64_t num_tokens = mm.positions3.Numel() / 3;
+    hidden = Qwen3VLForwardStepLastHidden(
+        input.queue, vl.weights().text, input.config, mm.inputs_embeds,
+        mm.positions3, num_tokens, mm.deepstack, mm.deepstack_levels,
+        cos_sin.tensor, input.attn_meta, input.attn_kv);
+  } else {
+    // TEXT-ONLY pooling (the embedding model's bread and butter): no tower
+    // ran, so no MultiModalInputs exists and the generative row's named
+    // MM-ENGINE-FORWARD refusal does NOT apply here — an embedding checkpoint
+    // embeds bare text by design (vLLM feeds `llm.embed(text)` through the
+    // same wrapped class). The positions come from the SAME producer the mm
+    // path's M-RoPE hook uses, with an empty image-span list: upstream's
+    // text-only get_rope_index branch (sequential t=h=w).
+    VT_CHECK(!input.token_ids.empty(),
+             "Qwen3-VL pooling forward: neither multimodal inputs nor token ids "
+             "on the step input — refusing rather than pooling an empty "
+             "prompt.");
+    int64_t mrope_delta = 0;
+    const std::vector<int32_t> positions3 = multimodal::Qwen3VLGetRopeIndex(
+        input.token_ids, /*images=*/{},
+        vl.weights().vision_cfg.spatial_merge_size, &mrope_delta);
+    hidden = Qwen3VLForwardStepTextLastHidden(
+        input.queue, vl.weights().text, input.config, input.token_ids,
+        positions3, cos_sin.tensor, input.attn_meta, input.attn_kv);
+  }
+  // `vocab` carries hidden_size — the pooling carrier contract, see the
+  // class comment.
+  return HostLogits(std::move(hidden), H);
+}
+
+ForwardLogits ForwardQwen3VLEmbedding(LoadedModel& model,
+                                      const ModelForwardInput& input) {
+  return ForwardQwen3VLPooling(model, input,
+                               "Qwen3VLForConditionalGenerationEmbedding");
+}
+
+ForwardLogits ForwardQwen3VLRerank(LoadedModel& model,
+                                   const ModelForwardInput& input) {
+  return ForwardQwen3VLPooling(model, input,
+                               "Qwen3VLForConditionalGenerationRerank");
+}
+
+// The embedding conversion's registry.py _ModelInfo: a POOLING model with NO
+// text-generation path (pooling_runner.py:22-27 admits exactly ["embed"] for
+// the wrapped class), still MULTIMODAL — the tower is the point of this row.
+inline constexpr ModelInfo kQwen3VLEmbedInfo{
+    .is_text_generation_model = false,
+    .is_pooling_model = true,
+    .is_hybrid = false,
+    .has_inner_state = false,
+    .supports_multimodal = true,
+    .score_type = "bi-encoder",
+};
+
+const ModelFactory kQwen3VLEmbedFactory{
+    .parse_config = &ParseQwen3VLForConditionalGenerationConfig,
+    .load_weights = &LoadQwen3VLEmbedding,
+    .prepare = &PrepareQwen3VLForConditionalGeneration,
+    .forward = &ForwardQwen3VLEmbedding,
+    .make_kv_cache = &MakeQwen3VLForConditionalGenerationKVCache,
+    // The SAME three runner hooks as the generative row — the runner's whole
+    // multimodal arm hangs on the first two, and MRoPE is required for this
+    // architecture (the embed hook refuses their absence).
+    .encode_mm = &EncodeMmQwen3VLForConditionalGeneration,
+    .embed_mm = &EmbedMmQwen3VLForConditionalGeneration,
+    .mrope_prompt_positions = &MropeQwen3VLForConditionalGeneration,
+    .is_dense_model = true,
+    // Same pair as the generative row (#2730): the embed hook splices the
+    // runner's device identifiers, and the reachable forward path resolves
+    // its step through the EmbedMm that was handed them.
+    .consumes_device_token_ids = true,
+    .embed_mm_consumes_device_token_ids = true,
+    // The forward above returns ONE row; without this bit the scheduler can
+    // co-batch and the EngineCore dies on the refusal instead of serializing.
+    .serves_one_sequence_per_step = true,
+};
+
+// MODEL-MM-QWEN3-VL-RERANK: the cross-encoder's registry.py _ModelInfo —
+// still a POOLING model (pooling_runner admits it the same way) with the
+// score type upstream spells for rerankers. `--convert classify` reaches it.
+inline constexpr ModelInfo kQwen3VLRerankInfo{
+    .is_text_generation_model = false,
+    .is_pooling_model = true,
+    .is_hybrid = false,
+    .has_inner_state = false,
+    .supports_multimodal = true,
+    .score_type = "cross-encoder",
+};
+
+// The whole factory is the embedding factory with the two head-specific
+// function pointers swapped: same tower load, same prepare, same KV, the
+// same three runner hooks, the same one-sequence-per-step bit.
+const ModelFactory kQwen3VLRerankFactory{
+    .parse_config = &ParseQwen3VLForConditionalGenerationConfig,
+    .load_weights = &LoadQwen3VLRerank,
+    .prepare = &PrepareQwen3VLForConditionalGeneration,
+    .forward = &ForwardQwen3VLRerank,
+    .make_kv_cache = &MakeQwen3VLForConditionalGenerationKVCache,
+    .encode_mm = &EncodeMmQwen3VLForConditionalGeneration,
+    .embed_mm = &EmbedMmQwen3VLForConditionalGeneration,
+    .mrope_prompt_positions = &MropeQwen3VLForConditionalGeneration,
+    .is_dense_model = true,
+    .consumes_device_token_ids = true,
+    .embed_mm_consumes_device_token_ids = true,
+    .serves_one_sequence_per_step = true,
+};
+
 }  // namespace
 
 std::unique_ptr<LoadedModel> MakeQwen3VLLoadedModel(Qwen3VLWeights weights) {
@@ -543,5 +894,16 @@ std::unique_ptr<LoadedModel> BorrowQwen3VLLoadedModel(
 
 REGISTER_VLLM_MODEL(qwen3_vl, "Qwen3VLForConditionalGeneration", kQwen3VLFactory,
                     kQwen3VLInfo)
+
+// The pooling row. Keyed distinctly (Resolve is first-exact-match); reached
+// only through `EngineParams::runner_pooling` / the server's `--runner
+// pooling`, which front-inserts this key into the candidate list.
+REGISTER_VLLM_MODEL(qwen3_vl_embed, "Qwen3VLForConditionalGenerationEmbedding",
+                    kQwen3VLEmbedFactory, kQwen3VLEmbedInfo)
+
+// The cross-encoder sibling of the same checkpoint family, reached through
+// `--runner pooling --convert classify`.
+REGISTER_VLLM_MODEL(qwen3_vl_rerank, "Qwen3VLForConditionalGenerationRerank",
+                    kQwen3VLRerankFactory, kQwen3VLRerankInfo)
 
 }  // namespace vllm

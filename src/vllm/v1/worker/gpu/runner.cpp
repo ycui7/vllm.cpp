@@ -4050,9 +4050,27 @@ ModelRunnerOutput GPUModelRunner::pool_tokens() {
       {static_cast<int64_t>(num_reqs), hidden});
 
   // PoolingMetadata over the GATHERED buffer: one row per sequence (first ==
-  // last == i), task embed, activation ON — the unconditional L2 normalize of
-  // pooling_runner.py:38 (a per-request use_activation knob is the matryoshka/
-  // dimensions residual, named in the row spec).
+  // last == i), the MODEL's own task, activation ON. The task comes from the
+  // pooler the registration installed — a bi-encoder row answers kEmbed and
+  // a cross-encoder row (MODEL-MM-QWEN3-VL-RERANK) answers kClassify — which
+  // is upstream's `get_supported_tasks` discipline applied at the one place
+  // that builds metadata here: the server runs ONE model per process, so the
+  // model's task set IS the request task set, and a request cannot steer a
+  // model into a task its pooler does not implement. (A per-request
+  // use_activation knob is the matryoshka/dimensions residual, named in the
+  // row spec.)
+  const std::vector<vllm::PoolingTask> supported =
+      vllm::PoolingRunner::GetSupportedTasks(*model_->pooler());
+  const bool classify_row =
+      std::find(supported.begin(), supported.end(),
+                vllm::PoolingTask::kClassify) != supported.end();
+  const vllm::PoolingTask task =
+      classify_row ? vllm::PoolingTask::kClassify : vllm::PoolingTask::kEmbed;
+  VT_CHECK(
+      classify_row || std::find(supported.begin(), supported.end(),
+                                vllm::PoolingTask::kEmbed) != supported.end(),
+      "pool_tokens: the registered pooler supports neither embed nor classify "
+      "— the row declares is_pooling_model without a runnable head");
   vllm::PoolingMetadata md;
   for (int i = 0; i < num_reqs; ++i) {
     md.pooling_cursor.first_token_indices.push_back(i);
@@ -4061,10 +4079,10 @@ ModelRunnerOutput GPUModelRunner::pool_tokens() {
     md.pooling_cursor.seq_lens.push_back(1);
     md.pooling_cursor.num_scheduled_tokens.push_back(1);
     vllm::PoolingParams pp;
-    pp.task = vllm::PoolingTask::kEmbed;
+    pp.task = task;
     pp.use_activation = true;
     md.pooling_params.push_back(pp);
-    md.tasks.push_back(vllm::PoolingTask::kEmbed);
+    md.tasks.push_back(task);
   }
   vllm::PoolerOutput pooled = pooling_runner_->Pool(hidden_rows, md);
   VT_CHECK(static_cast<int>(pooled.size()) == num_reqs,

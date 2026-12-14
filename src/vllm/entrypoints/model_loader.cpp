@@ -3551,7 +3551,33 @@ std::unique_ptr<LoadedEngine> LoadedEngine::FromModelDir(
     config = vllm::MaxwellConfigFromJson(config, model_dir);
     throw std::runtime_error(vllm::MaxwellForwardRefusal());
   }
-  const ModelRegistration& registration = ModelRegistry::Resolve(config);
+  // MODEL-MM-QWEN3-VL-EMBED: the `--runner pooling` task selector, the
+  // registry-side sibling of upstream vLLM's `runner=pooling` +
+  // `--convert embed` pair. Checkpoints whose `architectures` value is SHARED
+  // between the generative and embedding variants (Qwen3-VL: one arch string
+  // for both — upstream vLLM disambiguates with runner=pooling, which enters
+  // _EMBEDDING_MODELS via the --convert embed override) resolve to the
+  // "<arch>Embedding" row when — and only when — the caller asked for the
+  // pooling runner. The original candidate order is preserved: default loads
+  // (runner_pooling=false) resolve through the untouched architectures list
+  // byte-identically, and the generative row stays reachable under its exact
+  // key for every non-pooling caller.
+  std::vector<std::string> pooling_candidates;
+  if (params.runner_pooling && !config.architectures.empty()) {
+    // MODEL-MM-QWEN3-VL-RERANK: `--convert classify` selects the
+    // cross-encoder sibling row (mirrors upstream `--convert classify`, the
+    // pair partner of `runner=pooling`); the default stays `--convert embed`.
+    pooling_candidates = config.architectures;
+    pooling_candidates.insert(
+        pooling_candidates.begin(),
+        config.architectures.front() +
+            (params.convert_classify ? "Rerank" : "Embedding"));
+  }
+  const ModelRegistration& registration = pooling_candidates.empty()
+                                              ? ModelRegistry::Resolve(config)
+                                              : ModelRegistry::Resolve(
+                                                    std::span<const std::string>(
+                                                        pooling_candidates));
   // #2314, and see the GGUF branch above for why this precedes weight I/O.
   // No `GgufFile` on this path: `--fit` refuses by name rather than resolving to
   // nothing, because the safetensors footprint is not knowable here.
@@ -3633,6 +3659,31 @@ std::unique_ptr<LoadedEngine> LoadedEngine::FromModelDir(
     return LoadDflashDraft(resolved, SharedHeadSource(shards.get()));
   };
 
+  // MODEL-MM-QWEN3-VL-RERANK: the cross-encoder row's score rows are the
+  // tied lm_head's `yes`/`no` rows (reference get_binary_linear). The ids
+  // can only be named by the tokenizer, which exists exactly here — after
+  // the weights loaded, before the engine. Any OTHER pooling row (the
+  // bi-encoder embedding arm, every llama-style row) never carries
+  // "cross-encoder" and stays byte-identical.
+  const auto maybe_enable_rerank = [&](LoadedModel& loaded) {
+    if (!registration.info.is_pooling_model ||
+        registration.info.score_type != "cross-encoder") {
+      return;
+    }
+    const auto encode_word = [&](const char* word) {
+      const std::vector<int32_t> ids = tokenizer.Encode(word);
+      if (ids.size() != 1 || tokenizer.TokenText(ids[0]) != word) {
+        throw std::runtime_error(
+            std::string("rerank row: the added token '") + word +
+            "' did not encode to a single id equal to itself — the reranker "
+            "cannot be scored without it (refusing rather than guessing an "
+            "id)");
+      }
+      return ids[0];
+    };
+    loaded.EnableRerankScoring(encode_word("yes"), encode_word("no"));
+  };
+
   // Live architecture dispatch: consume config.architectures in order and let
   // the matched registration own the weight-name map/loader. Unknown dense
   // configs now reject instead of falling through num_experts == 0.
@@ -3650,7 +3701,7 @@ std::unique_ptr<LoadedEngine> LoadedEngine::FromModelDir(
     // #607 L3 production call site (see the GGUF branch above for the argument).
     ModelSource source = ModelSource::FromSafetensorsOwned(shards);
     source.multimodal = &params.multimodal;
-    std::unique_ptr<LoadedModel> model = ModelRegistry::Load(config, source);
+    std::unique_ptr<LoadedModel> model = ModelRegistry::Load(registration, config, source);
     ReportLoadPhase("weights", SecondsSince(t_weights));
     ReportLoadBytes();
 
@@ -3675,6 +3726,7 @@ std::unique_ptr<LoadedEngine> LoadedEngine::FromModelDir(
             registration.factory->supports_weight_offload);
 
     maybe_attach_mtp(*model);
+    maybe_enable_rerank(*model);
     std::unique_ptr<DflashDraft> dflash = maybe_load_dflash();
     return std::unique_ptr<LoadedEngine>(new LoadedEngine(
         std::move(config), std::move(model), std::move(tokenizer), params,
@@ -3691,7 +3743,7 @@ std::unique_ptr<LoadedEngine> LoadedEngine::FromModelDir(
     // #607 L3 production call site (see the GGUF branch above for the argument).
     ModelSource source = ModelSource::FromSafetensorsOwned(shards, &load_queue);
     source.multimodal = &params.multimodal;
-    std::unique_ptr<LoadedModel> model = ModelRegistry::Load(config, source);
+    std::unique_ptr<LoadedModel> model = ModelRegistry::Load(registration, config, source);
     ReportLoadPhase("weights", SecondsSince(t_weights));
     ReportLoadBytes();
 
@@ -3716,6 +3768,7 @@ std::unique_ptr<LoadedEngine> LoadedEngine::FromModelDir(
             registration.factory->supports_weight_offload);
 
     maybe_attach_mtp(*model);
+    maybe_enable_rerank(*model);
     std::unique_ptr<DflashDraft> dflash = maybe_load_dflash();
     return std::unique_ptr<LoadedEngine>(new LoadedEngine(
         std::move(config), std::move(model), std::move(tokenizer), params,

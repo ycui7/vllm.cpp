@@ -157,6 +157,39 @@ std::string LLMEngine::add_pooling_request(const std::string& request_id,
   return req_id;
 }
 
+// MODEL-MM-QWEN3-VL-EMBED: the mm sibling above. Identical pooling defaults
+// and identical lifecycle — the ONLY difference is the input carrier: the
+// placeholder-expanded ids and the per-item features arrive already paired
+// (the seam produced them together), so process_inputs_mm is the right
+// front-end and the features ride to the Request untouched.
+std::string LLMEngine::add_pooling_request(const std::string& request_id,
+                                           multimodal::MultiModalInputs mm_inputs,
+                                           PoolingParams pooling_params,
+                                           int priority) {
+  SamplingParams greedy;
+  greedy.temperature = 0.0;
+  greedy.max_tokens = 1;
+
+  EngineCoreRequest request = input_processor_.process_inputs_mm(
+      request_id, std::move(mm_inputs.prompt_token_ids),
+      std::move(mm_inputs.mm_features), std::move(greedy),
+      /*arrival_time=*/std::nullopt, priority);
+  // Same defaults the text entry point pins.
+  if (!pooling_params.task.has_value()) pooling_params.task = PoolingTask::kEmbed;
+  if (!pooling_params.use_activation.has_value())
+    pooling_params.use_activation = true;
+  request.pooling_params = std::move(pooling_params);
+  const std::string req_id = request.request_id;
+
+  output_processor_.add_request(request, /*prompt=*/std::nullopt,
+                                /*request_index=*/0);
+
+  auto req = std::make_unique<Request>(
+      Request::FromEngineCoreRequest(request, block_hasher_));
+  engine_core_.add_request(std::move(req));
+  return req_id;
+}
+
 void LLMEngine::FanOutParallelSampling(const EngineCoreRequest& request,
                                        std::optional<std::string> prompt) {
   // llm_engine.py:280-291. Build the shared ParentRequest, then register n child
@@ -323,6 +356,31 @@ RequestOutput LLMEngine::embed(std::vector<int32_t> prompt_token_ids,
                                PoolingParams pooling_params,
                                const std::string& request_id, int priority) {
   add_pooling_request(request_id, std::move(prompt_token_ids),
+                      std::move(pooling_params), priority);
+  RequestOutput result;
+  while (true) {
+    std::vector<RequestOutput> step_outputs = step();
+    bool self_finished = false;
+    for (RequestOutput& out : step_outputs) {
+      if (out.request_id == request_id && out.finished) {
+        result = std::move(out);
+        self_finished = true;
+      }
+    }
+    if (self_finished) break;
+    if (!has_unfinished_requests()) break;
+  }
+  return result;
+}
+
+// MODEL-MM-QWEN3-VL-EMBED: the mm embed entry point. The scheduler's pooling
+// stop makes this return after exactly one engine step (prefill + pooled),
+// and the features merged into that step are the ones the caller paired with
+// the placeholder-expanded ids — never a placeholder-only forward.
+RequestOutput LLMEngine::embed(multimodal::MultiModalInputs mm_inputs,
+                               PoolingParams pooling_params,
+                               const std::string& request_id, int priority) {
+  add_pooling_request(request_id, std::move(mm_inputs),
                       std::move(pooling_params), priority);
   RequestOutput result;
   while (true) {

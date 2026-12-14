@@ -432,10 +432,21 @@ inline OwnedTensor LoadMergedBf16RawNK(const TensorResolver& get,
     // in_proj_qkv F8_E4M3 [10240,5120] + scalar weight_scale/input_scale). The
     // shard is materialized to BF16 below so the merge, the TP row split and the
     // nk=true MatmulBT orientation stay exactly as they were for a BF16 shard.
+    // MODEL-MM-QWEN3-VL-EMBED / -RERANK: `U8` joins that accepted set for the
+    // SAME reason — the modelopt NVFP4 community releases of the Qwen3-VL
+    // pooling checkpoints (Qwen/Qwen3-VL-Embedding-2B-NVFP4,
+    // Qwen3-VL-Reranker-2B-NVFP4) store every text linear as packed E2M1
+    // nibbles (U8 [N, K/2]) beside `<name>_scale` (F8_E4M3 [N, K/16]) and
+    // `<name>_global_scale` (F32); the materialize arm below dequantizes them
+    // to BF16 through the shared modelopt utility, so they merge exactly as
+    // an FP8 shard does. A U8 shard WITHOUT its scale pair still dies in the
+    // materialize arm BY NAME.
     VT_CHECK(tensor.dtype == "BF16" || tensor.dtype == "F8_E4M3" ||
+                 tensor.dtype == "U8" ||
                  (allow_f16 && tensor.dtype == "F16"),
              "dense loader: unsupported dtype '" + tensor.dtype + "' for " + name +
-                 "; supported: BF16, F8_E4M3 (+ <name>_scale)" +
+                 "; supported: BF16, F8_E4M3 (+ <name>_scale), U8 NVFP4 "
+                 "(+ <name>_scale, <name>_global_scale)" +
                  (allow_f16 ? ", F16" : ""));
     VT_CHECK(tensor.shape.size() == 2,
              "dense loader: expected 2-D weight for " + name);
@@ -443,8 +454,16 @@ inline OwnedTensor LoadMergedBf16RawNK(const TensorResolver& get,
              "dense loader: merged BF16 shard has an empty dimension: " + name);
     VT_CHECK(tensor.data != nullptr,
              "dense loader: merged BF16 shard has null data: " + name);
-    if (in_dim < 0) in_dim = tensor.shape[1];
-    VT_CHECK(tensor.shape[1] == in_dim,
+    // The shared input width is LOGICAL: a U8 NVFP4 shard stores shape[1]
+    // as K/2 (the packed byte width) while every other dtype stores shape[1]
+    // = K already. Normalizing here is what lets the width check AND the
+    // merge copy below (row_bytes = in_dim * sizeof(bf16)) see one number;
+    // without it the U8 arm set in_dim to the packed width and the final
+    // byte accounting died on a healthy checkpoint.
+    const int64_t in_width =
+        tensor.dtype == "U8" ? 2 * tensor.shape[1] : tensor.shape[1];
+    if (in_dim < 0) in_dim = in_width;
+    VT_CHECK(in_width == in_dim,
              "dense loader: merged BF16 shards must share input width");
     VT_CHECK(out_dim <= std::numeric_limits<int64_t>::max() - tensor.shape[0],
              "dense loader: merged BF16 output width overflow");
@@ -498,6 +517,64 @@ inline OwnedTensor LoadMergedBf16RawNK(const TensorResolver& get,
         std::memcpy(&half, src + e * 2, 2);
         staged[i][e] = vt::F32ToBF16(vt::F16ToF32(half));
       }
+      MaybeReleaseSourcePages(shard.data, shard.nbytes);
+      src_ptr[i] = reinterpret_cast<const uint8_t*>(staged[i].data());
+      src_bytes[i] = staged[i].size() * sizeof(uint16_t);
+      continue;
+    }
+    if (shard.dtype == "U8") {
+      // modelopt NVFP4 W4A16 shard (see the collection check). On-disk
+      // truth (verified on LifetimeMistake/Qwen3-VL-Embedding-2B-NVFP4's
+      // q_proj, H=2048): `weight` U8 [N, K/2] — the SHAPE CARRIES THE PACKED
+      // WIDTH (shape[1] is K/2, not K); `<name>_scale` F8_E4M3 [N, K/16];
+      // the per-tensor multiplier is `<name>_scale_2` F32 scalar under the
+      // modelopt naming (vLLM modelopt.py `weight_scale_2`) and
+      // `<name>_global_scale` under the compressed-tensors naming — both
+      // accepted, the file decides. Dequantized to BF16 through the SAME
+      // utility the MiniMax-H3 and LTX-2 loaders use (nvfp4_dequant.h,
+      // ported from vLLM's nvfp4_emulation_utils.dequantize_to_dtype,
+      // swizzle=False — the on-disk convention), then merged as ordinary
+      // BF16 bytes. This is a LOAD-time dequant: the resident GEMM is BF16,
+      // so the runtime profile is BF16 while the checkpoint stays 4-bit on
+      // disk. The resident Marlin W4A16 path is the named follow-up.
+      const int64_t rows = shard.shape[0];
+      const int64_t packed_cols = shard.shape[1];
+      const int64_t cols = 2 * packed_cols;  // full input width
+      VT_CHECK(cols % 16 == 0,
+               "dense loader: NVFP4 shard " + names[i] +
+                   " has input width " + std::to_string(cols) +
+                   ", not a multiple of the 16-element group");
+      VT_CHECK(shard.nbytes == static_cast<size_t>(rows) *
+                                  static_cast<size_t>(packed_cols),
+               "dense loader: NVFP4 shard " + names[i] +
+                   " byte size does not match its packed [N, K/2] shape");
+      const StTensor& sc = get(names[i] + "_scale");
+      VT_CHECK(sc.dtype == "F8_E4M3" &&
+                   sc.nbytes ==
+                       static_cast<size_t>(rows) *
+                           static_cast<size_t>(cols / 16),
+               "dense loader: " + names[i] +
+                   "_scale must be F8_E4M3 with one value per 16-element "
+                   "group for a U8 NVFP4 shard");
+      // The global multiplier: modelopt spells it `<name>_scale_2` (its
+      // weight_scale_2), compressed-tensors `<name>_global_scale`. Neither
+      // present is a load failure BY NAME.
+      const StTensor* gs = nullptr;
+      try {
+        gs = &get(names[i] + "_scale_2");
+      } catch (const std::exception&) {
+        gs = &get(names[i] + "_global_scale");
+      }
+      VT_CHECK(gs->dtype == "F32" && gs->nbytes == 4 && gs->data != nullptr,
+               "dense loader: " + names[i] +
+                   " global scale (_scale_2/_global_scale) must be a single "
+                   "F32 scalar for a U8 NVFP4 shard");
+      float global = 0.0F;
+      std::memcpy(&global, gs->data, 4);
+      staged[i].resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+      DequantNvfp4ToBf16(static_cast<const uint8_t*>(shard.data),
+                         static_cast<const uint8_t*>(sc.data), global, rows,
+                         cols, staged[i].data());
       MaybeReleaseSourcePages(shard.data, shard.nbytes);
       src_ptr[i] = reinterpret_cast<const uint8_t*>(staged[i].data());
       src_bytes[i] = staged[i].size() * sizeof(uint16_t);

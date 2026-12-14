@@ -153,7 +153,14 @@ DevW MakeDevBf16(Backend& b, Queue& q, const std::vector<uint16_t>& bf,
     stride *= shape[static_cast<size_t>(i)];
   }
   VT_CHECK(bf.size() * sizeof(uint16_t) >= bytes,
-           "qwen3-vl vision: weight store is smaller than its declared shape");
+           std::string("qwen3-vl vision: weight store is smaller than its ") +
+               "declared shape [declared=" + [&]{
+                   std::string s;
+                   for (auto v : shape) { s += std::to_string(v) + "x"; }
+                   return s;
+                 }() +
+               "declared_bytes=" + std::to_string(bytes) +
+               " store_bytes=" + std::to_string(bf.size() * sizeof(uint16_t)) + "]");
   if (bytes != 0) b.Copy(q, d.p, bf.data(), bytes);
   return d;
 }

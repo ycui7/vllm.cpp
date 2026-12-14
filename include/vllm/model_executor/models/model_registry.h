@@ -215,6 +215,25 @@ class LoadedModel {
   // every text-generation model is byte-identical.
   virtual const class Pooler* pooler() const { return nullptr; }
 
+  // MODEL-MM-QWEN3-VL-RERANK: install the cross-encoder's score rows — the
+  // mirror of the reference `get_binary_linear`
+  // (Qwen/Qwen3-VL-Reranker-2B `scripts/qwen3_vl_reranker.py`): the classifier
+  // is the tied lm_head's `yes` row minus its `no` row, and the score is
+  // `sigmoid(h_last · w)`. It lives on the type-erased base for the same
+  // reason `pooler()` does: the ONLY caller is `LoadedEngine::FromModelDir`,
+  // which is where the tokenizer (the only thing that can name the yes/no
+  // ids) first exists — after the loader, before the engine. The rows
+  // themselves are model-private storage, so the extraction belongs to the
+  // concrete model. Default: refuse BY NAME; only the row whose registration
+  // declares `score_type == "cross-encoder"` is ever asked.
+  virtual void EnableRerankScoring(int32_t /*yes_token_id*/,
+                                   int32_t /*no_token_id*/) {
+    throw std::runtime_error(
+        "EnableRerankScoring: this registration declares cross-encoder scoring "
+        "but the concrete model implements no score head — refusing rather "
+        "than serving zero scores");
+  }
+
   // ── SPEC-MTP I5d-pre: typed access to the MTP draft, without breaking the
   //    type-erasure of this base. Only the concrete Qwen3.5 dense/MoE
   //    LoadedModel (which owns the target Qwen3_5DenseWeights/Qwen3_5MoeWeights)
@@ -1210,6 +1229,13 @@ class ModelRegistry {
 
   // Type-erased construction and live runner hooks.
   static std::unique_ptr<LoadedModel> Load(const HfConfig& config,
+                                           const ModelSource& source);
+  // MODEL-MM-QWEN3-VL-EMBED: construct through an ALREADY-RESOLVED
+  // registration. The task selector (`--runner pooling`) resolves once; the
+  // resolve must flow into construction, or the dispatch and the model can
+  // land on different rows of a shared `architectures` value.
+  static std::unique_ptr<LoadedModel> Load(const ModelRegistration& registration,
+                                           const HfConfig& config,
                                            const ModelSource& source);
   static void Prepare(LoadedModel& model, const HfConfig& config,
                       vt::Queue& queue);

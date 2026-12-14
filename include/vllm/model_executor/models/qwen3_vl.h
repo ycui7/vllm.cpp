@@ -170,6 +170,35 @@ std::vector<float> Qwen3VLForwardStepLastLogits(
     const vt::Tensor& cos_sin_cache_bf16, const v1::CommonAttentionMetadata& meta,
     const std::vector<PagedKvCache>& attn_kv);
 
+// POOLING twin of the step above (MODEL-MM-QWEN3-VL-EMBED): run the SAME
+// forked VL decoder core and stop at the post-final-RMSNorm hidden, returning
+// the LAST token's row [hidden] as host f32 — no lm_head. The carrier contract
+// is the llama_embedding_registry.cpp one: the PoolingRunner reads the host
+// ForwardLogits as [rows, hidden] with `vocab` carrying hidden_size, so this
+// row is what the pooling registration wraps in HostLogits(row, hidden_size).
+std::vector<float> Qwen3VLForwardStepLastHidden(
+    vt::Queue& queue, const Qwen3DenseWeights& weights_text, const HfConfig& config,
+    const vt::Tensor& inputs_embeds, const vt::Tensor& positions3,
+    int64_t num_tokens, const vt::Tensor& deepstack, int64_t deepstack_levels,
+    const vt::Tensor& cos_sin_cache_bf16, const v1::CommonAttentionMetadata& meta,
+    const std::vector<PagedKvCache>& attn_kv);
+
+// TEXT-ONLY pooling step (MODEL-MM-QWEN3-VL-EMBED): the embedding server's
+// plain-text input has no tower output to merge, so no MultiModalInputs
+// reaches the forward. The token half is the SAME embedding lookup the mm
+// embed hook performs (qwen3_vl.cpp prefill/decode precedent), and the
+// positions are upstream's text-only get_rope_index branch — sequential
+// positions broadcast across all three MRoPE rows, produced by
+// Qwen3VLGetRopeIndex with an EMPTY image-span list. `positions3` is the
+// flat row-major [3, T] int32 vector it returns. Everything after that is
+// the shared decoder core: identical op sequence to the mm pooling arm, so
+// text and image prompts pool from the same stream.
+std::vector<float> Qwen3VLForwardStepTextLastHidden(
+    vt::Queue& queue, const Qwen3DenseWeights& weights_text, const HfConfig& config,
+    const std::vector<int32_t>& token_ids, const std::vector<int32_t>& positions3,
+    const vt::Tensor& cos_sin_cache_bf16, const v1::CommonAttentionMetadata& meta,
+    const std::vector<PagedKvCache>& attn_kv);
+
 // RUNNER-ROUTE: the ON-DEVICE variant of the step above. Identical forward, but the
 // last-token [1, vocab] f32 logits stay resident on device — returned as a
 // ForwardLogits::on_device() carrier (pool-backed, mirrors qwen3_dense.cpp

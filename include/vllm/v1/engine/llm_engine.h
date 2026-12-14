@@ -188,6 +188,30 @@ class LLMEngine {
                       PoolingParams pooling_params = {},
                       const std::string& request_id = "0", int priority = 0);
 
+  // MODEL-MM-QWEN3-VL-EMBED: mm form of add_pooling_request, the pooling
+  // sibling of add_request(const MultiModalInputs&). MultiModalInputs already
+  // carries the placeholder-expanded prompt ids and the per-item mm_features,
+  // so the request arrives exactly like a generate-mm request — only the
+  // pooling-task defaults differ. The features ride EngineCoreRequest
+  // unconditionally (process_inputs_mm :262); the Request ctor copies them
+  // unconditionally (request.cpp:113); the pooling arm needs nothing further.
+  std::string add_pooling_request(const std::string& request_id,
+                                  multimodal::MultiModalInputs mm_inputs,
+                                  PoolingParams pooling_params = {},
+                                  int priority = 0);
+
+  // MODEL-MM-QWEN3-VL-EMBED: multimodal overload of the embed entry point —
+  // the pooling sibling of generate(const MultiModalInputs&) above. The
+  // caller (the OpenAI embedder on a per-arch mm seam) owns the placeholder-
+  // expanded prompt ids AND the per-item mm_features, exactly like the
+  // chat-to-generate flow; only the pooling-task defaults differ. Feeding
+  // image placeholders through the TEXT embed entry point is never
+  // acceptable — the request would carry placeholder ids with no features to
+  // merge and the model would answer from the placeholders.
+  RequestOutput embed(multimodal::MultiModalInputs mm_inputs,
+                      PoolingParams pooling_params = {},
+                      const std::string& request_id = "0", int priority = 0);
+
   // The rolling prefix-cache hit rate (queries/hits in TOKENS over the most
   // recent 1000 requests). See EngineCore::prefix_cache_metrics.
   const CachingMetrics& prefix_cache_metrics() const {
